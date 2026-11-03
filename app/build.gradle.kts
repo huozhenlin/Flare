@@ -69,6 +69,8 @@ android {
 
     buildTypes {
         debug {
+            applicationIdSuffix = ".httpapi"
+            versionNameSuffix = "-httpapi"
             if (hasSigningProps) {
                 signingConfig = signingConfigs.getByName("flare")
             }

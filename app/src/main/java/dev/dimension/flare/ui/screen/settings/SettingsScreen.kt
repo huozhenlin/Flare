@@ -4,24 +4,35 @@ import android.content.Intent
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedListItem
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import compose.icons.FontAwesomeIcons
@@ -42,6 +53,7 @@ import compose.icons.fontawesomeicons.solid.Sliders
 import compose.icons.fontawesomeicons.solid.TableList
 import dev.dimension.flare.BuildConfig
 import dev.dimension.flare.R
+import dev.dimension.flare.httpapi.FlareHttpServer
 import dev.dimension.flare.ui.component.BackButton
 import dev.dimension.flare.ui.component.FAIcon
 import dev.dimension.flare.ui.component.FlareLargeFlexibleTopAppBar
@@ -100,7 +112,27 @@ internal fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    var showHttpApiSettings by remember { mutableStateOf(false) }
+    var httpApiAuthenticationEnabled by remember {
+        mutableStateOf(FlareHttpServer.isAuthenticationEnabled(context))
+    }
+    var httpApiPort by remember { mutableStateOf(FlareHttpServer.configuredPort(context)) }
     val topAppBarScrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    if (BuildConfig.DEBUG && showHttpApiSettings) {
+        HttpApiSettingsDialog(
+            initialAuthenticationEnabled = httpApiAuthenticationEnabled,
+            initialPort = httpApiPort,
+            onDismiss = { showHttpApiSettings = false },
+            onApply = { authenticationEnabled, port ->
+                FlareHttpServer.setAuthenticationEnabled(context, authenticationEnabled)
+                FlareHttpServer.setPort(context, port)
+                httpApiAuthenticationEnabled = authenticationEnabled
+                httpApiPort = port
+                showHttpApiSettings = false
+            },
+        )
+    }
     FlareScaffold(
         topBar = {
             FlareLargeFlexibleTopAppBar(
@@ -404,10 +436,28 @@ internal fun SettingsScreen(
             ) {
                 if (BuildConfig.DEBUG) {
                     SegmentedListItem(
+                        onClick = { showHttpApiSettings = true },
+                        shapes = ListItemDefaults.first(),
+                        content = { Text(text = "HTTP API") },
+                        leadingContent = {
+                            ThemedIcon(
+                                imageVector = FontAwesomeIcons.Solid.Globe,
+                                contentDescription = null,
+                                color = ThemeIconData.Color.SapphireBlue,
+                            )
+                        },
+                        supportingContent = {
+                            Text(
+                                "Port $httpApiPort · " +
+                                    if (httpApiAuthenticationEnabled) "Token enabled" else "Token disabled",
+                            )
+                        },
+                    )
+                    SegmentedListItem(
                         onClick = {
                             toColorSpace.invoke()
                         },
-                        shapes = ListItemDefaults.first(),
+                        shapes = ListItemDefaults.item(),
                         content = {
                             Text(text = "Color Space")
                         },
@@ -447,4 +497,75 @@ internal fun SettingsScreen(
             }
         }
     }
+}
+
+@Composable
+private fun HttpApiSettingsDialog(
+    initialAuthenticationEnabled: Boolean,
+    initialPort: Int,
+    onDismiss: () -> Unit,
+    onApply: (Boolean, Int) -> Unit,
+) {
+    val context = LocalContext.current
+    var authenticationEnabled by remember(initialAuthenticationEnabled) {
+        mutableStateOf(initialAuthenticationEnabled)
+    }
+    var portText by remember(initialPort) { mutableStateOf(initialPort.toString()) }
+    val port = portText.toIntOrNull()
+    val portValid = port != null && port in 1024..65535
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("HTTP API") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Require bearer token")
+                        Text("Enabled by default. Disable only on a trusted private network.")
+                    }
+                    Switch(
+                        checked = authenticationEnabled,
+                        onCheckedChange = { authenticationEnabled = it },
+                    )
+                }
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { value ->
+                        if (value.all(Char::isDigit) && value.length <= 5) portText = value
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Port") },
+                    supportingText = {
+                        Text(if (portValid) "Listening port: $port" else "Enter a port from 1024 to 65535")
+                    },
+                    isError = !portValid,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+                if (authenticationEnabled) {
+                    Text("Bearer token")
+                    Text(FlareHttpServer.bearerToken(context))
+                }
+                Text("Changing the port restarts the HTTP server immediately.")
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = portValid,
+                onClick = { onApply(authenticationEnabled, requireNotNull(port)) },
+            ) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }

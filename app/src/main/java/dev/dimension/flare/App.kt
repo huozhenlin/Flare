@@ -18,6 +18,7 @@ import dev.dimension.flare.common.CorruptImageRetryInterceptor
 import dev.dimension.flare.di.AndroidKoinApplication
 import dev.dimension.flare.di.koinGet
 import dev.dimension.flare.feature.plugin.PluginSubsystemV1
+import dev.dimension.flare.httpapi.FlareHttpServer
 import dev.dimension.flare.ui.component.proxyImageFetcherFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -31,6 +32,9 @@ class App :
         super.onCreate()
         startKoin<AndroidKoinApplication> {
             androidContext(this@App)
+        }
+        if (BuildConfig.DEBUG) {
+            FlareHttpServer.start(this)
         }
     }
 
