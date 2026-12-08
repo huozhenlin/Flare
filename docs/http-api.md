@@ -10,6 +10,7 @@ The server starts with the application process and stops when Android kills that
 - Account credentials: `GET /v1/accounts/credential` (always requires bearer authentication, even when authentication is disabled globally)
 - Post search: `POST /v1/search/posts`
 - User search: `POST /v1/search/users`
+- Status replies: `POST /v1/status/replies` (body: `status_id` required, optional `account_id`, `account_host`, `limit`, `cursor`)
 - Authentication: `Authorization: Bearer <token>` by default; it can be disabled from `Settings` → `HTTP API`
 
 Bearer-token authentication is enabled by default. The token is generated on first startup, stored

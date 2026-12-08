@@ -379,6 +379,7 @@ internal fun SettingsScreen(
     toPostActionLayout: () -> Unit,
 ) {
     var showProxy by remember { mutableStateOf(false) }
+    var showHttpApi by remember { mutableStateOf(false) }
     val window = LocalComposeWindow.current
     val state by producePresenter {
         presenter(
@@ -2439,6 +2440,15 @@ internal fun SettingsScreen(
                 caption = { Text(stringResource(Res.string.proxy_settings_subtitle)) },
             ) {
                 ProxySettingsContent()
+            }
+
+            Expander(
+                expanded = showHttpApi,
+                onExpandedChanged = { showHttpApi = it },
+                heading = { Text("HTTP API") },
+                caption = { Text("LAN HTTP API: accounts, credentials, and X search") },
+            ) {
+                HttpApiSettingsContent()
             }
 
             CardExpanderItem(

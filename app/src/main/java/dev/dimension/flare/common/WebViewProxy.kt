@@ -51,6 +51,7 @@ internal object WebViewProxy {
                                 ProxyMode.PROXY -> {
                                     val scheme =
                                         when (connection.protocol) {
+                                            ProxyProtocol.HTTP -> "http"
                                             ProxyProtocol.HTTPS -> "https"
                                             ProxyProtocol.SOCKS5 -> "socks5"
                                             null -> error("Missing proxy protocol")

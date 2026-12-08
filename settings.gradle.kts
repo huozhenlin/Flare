@@ -20,6 +20,9 @@ plugins {
 dependencyResolutionManagement {
     // repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        // Fast mirror of maven central (and friends); tried first, misses fall
+        // through to the authoritative repositories below.
+        maven("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/")
         google()
         mavenCentral()
         maven("https://central.sonatype.com/repository/maven-snapshots/")

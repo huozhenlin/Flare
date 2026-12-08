@@ -123,26 +123,42 @@ public fun okhttp3.OkHttpClient.Builder.configureProxy(connection: ProxyConnecti
 
             ProxyMode.PROXY -> {
                 proxyAuthenticator(Authenticator.NONE)
-                if (connection.protocol == ProxyProtocol.HTTPS) {
-                    proxy(
-                        Proxy(
-                            Proxy.Type.HTTP,
-                            InetSocketAddress.createUnresolved(requireNotNull(connection.host), requireNotNull(connection.port)),
-                        ),
-                    )
-                    dns { hostname ->
-                        if (!hostname.equals(connection.host, ignoreCase = true)) {
-                            throw UnknownHostException("Local target DNS is disabled while using a proxy")
+                when (connection.protocol) {
+                    // Plain HTTP CONNECT proxy: no TLS on the proxy hop itself.
+                    ProxyProtocol.HTTP ->
+                        proxy(
+                            Proxy(
+                                Proxy.Type.HTTP,
+                                InetSocketAddress.createUnresolved(requireNotNull(connection.host), requireNotNull(connection.port)),
+                            ),
+                        )
+
+                    // HTTPS here means the proxy hop itself is TLS-wrapped.
+                    ProxyProtocol.HTTPS -> {
+                        proxy(
+                            Proxy(
+                                Proxy.Type.HTTP,
+                                InetSocketAddress.createUnresolved(requireNotNull(connection.host), requireNotNull(connection.port)),
+                            ),
+                        )
+                        dns { hostname ->
+                            if (!hostname.equals(connection.host, ignoreCase = true)) {
+                                throw UnknownHostException("Local target DNS is disabled while using a proxy")
+                            }
+                            Dns.SYSTEM.lookup(hostname)
                         }
-                        Dns.SYSTEM.lookup(hostname)
+                        socketFactory(HttpsProxySocketFactory())
                     }
-                    socketFactory(HttpsProxySocketFactory())
-                } else {
-                    proxy(Proxy.NO_PROXY)
-                    dns { hostname -> listOf(InetAddress.getByAddress(hostname, byteArrayOf(127, 0, 0, 1))) }
-                    socketFactory(Socks5SocketFactory(connection))
-                    // Placeholder addresses cannot prove that two HTTP/2 origins share a remote IP.
-                    protocols(listOf(Protocol.HTTP_1_1))
+
+                    ProxyProtocol.SOCKS5 -> {
+                        proxy(Proxy.NO_PROXY)
+                        dns { hostname -> listOf(InetAddress.getByAddress(hostname, byteArrayOf(127, 0, 0, 1))) }
+                        socketFactory(Socks5SocketFactory(connection))
+                        // Placeholder addresses cannot prove that two HTTP/2 origins share a remote IP.
+                        protocols(listOf(Protocol.HTTP_1_1))
+                    }
+
+                    null -> error("Missing proxy protocol")
                 }
                 retryOnConnectionFailure(false)
             }

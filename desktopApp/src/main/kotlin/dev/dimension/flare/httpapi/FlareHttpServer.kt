@@ -5,6 +5,7 @@ import dev.dimension.flare.data.datasource.microblog.PostActionFamily
 import dev.dimension.flare.data.datasource.microblog.capabilities
 import dev.dimension.flare.data.datasource.microblog.paging.PagingRequest
 import dev.dimension.flare.data.platform.xqtSessionCookie
+import dev.dimension.flare.data.platform.xqtStatusReplies
 import dev.dimension.flare.data.repository.AccountMicroblogDataSource
 import dev.dimension.flare.data.repository.AccountService
 import dev.dimension.flare.di.koinGet
@@ -37,6 +38,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
@@ -45,6 +48,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.logging.Logger
 import java.util.prefs.Preferences
+import kotlin.system.exitProcess
 
 /** Desktop JVM port of the debug-only private-LAN HTTP API backed by Flare's authenticated social data sources. */
 internal object FlareHttpServer {
@@ -240,6 +244,22 @@ internal object FlareHttpServer {
                                 writeJson(output, 200, searchUsers(request.body))
                             }
 
+                            request.method == "GET" && request.path == "/v1/app/version" -> {
+                                writeJson(output, 200, appVersionResponse())
+                            }
+
+                            request.method == "POST" && request.path == "/v1/update/apply" -> {
+                                if (!authenticationEnabled) {
+                                    writeError(output, 403, "Update requires bearer authentication")
+                                } else {
+                                    writeJson(output, 200, applyUpdateResponse(request.body))
+                                }
+                            }
+
+                            request.method == "POST" && request.path == "/v1/status/replies" -> {
+                                writeJson(output, 200, statusRepliesResponse(request.body))
+                            }
+
                             else -> {
                                 writeError(output, 404, "Unknown endpoint")
                             }
@@ -359,13 +379,166 @@ internal object FlareHttpServer {
             }
         }
 
-    private suspend fun selectAccount(request: SearchRequest): AccountMicroblogDataSource {
+    private suspend fun selectAccount(request: SearchRequest): AccountMicroblogDataSource =
+        selectAccount(request.accountId, request.accountHost)
+
+    private suspend fun selectAccount(
+        accountId: String?,
+        accountHost: String?,
+    ): AccountMicroblogDataSource {
         val candidates = koinGet<AccountService>().allAccountServicesFlow().first().filter { it.platformId == X_PLATFORM_ID }
         return candidates.firstOrNull {
-            (request.accountId == null || it.accountKey.id == request.accountId) &&
-                (request.accountHost == null || it.accountKey.host.equals(request.accountHost, ignoreCase = true))
+            (accountId == null || it.accountKey.id == accountId) &&
+                (accountHost == null || it.accountKey.host.equals(accountHost, ignoreCase = true))
         } ?: throw ApiException(404, "No matching logged-in X account")
     }
+
+    private fun appVersionResponse(): JsonObject =
+        buildJsonObject {
+            put("api_version", API_VERSION)
+            put("version_name", dev.dimension.flare.BuildConfig.versionName)
+            put("version_code", dev.dimension.flare.BuildConfig.versionCode)
+        }
+
+    /**
+     * Self-update: downloads the new Windows zip, spawns a detached PowerShell updater
+     * that waits for this process to exit, overwrites the install directory, and restarts
+     * the app. The HTTP response returns immediately; the JVM exits shortly after.
+     */
+    private fun applyUpdateResponse(body: ByteArray): JsonObject {
+        val request = UpdateRequest.parse(body)
+        val current = dev.dimension.flare.BuildConfig.versionCode
+        request.expectedVersionCode?.let { expected ->
+            if (expected <= current) throw ApiException(409, "Already up to date (installed=$current, expected=$expected)")
+        }
+        val command =
+            ProcessHandle.current().info().command().orElse(null)
+                ?: throw ApiException(409, "Not running from a packaged executable; update requires the Flare.exe layout")
+        val exePath =
+            runCatching { Path.of(command).toRealPath() }.getOrElse { throw ApiException(409, "Cannot resolve executable path") }
+        if (!exePath.fileName.toString().endsWith(".exe", ignoreCase = true)) {
+            throw ApiException(409, "Not running from a packaged executable; update requires the Flare.exe layout")
+        }
+        val installRoot = exePath.parent.parent
+
+        val zipPath = Files.createTempFile("flare-update-", ".zip")
+        Thread(
+            {
+                try {
+                    downloadTo(request.zipUrl, zipPath)
+                    if (!isZipFile(zipPath)) throw IllegalStateException("Downloaded update is not a zip file")
+                    val scriptPath = Files.createTempFile("flare-updater-", ".ps1")
+                    val script =
+                        buildString {
+                            append("\$ErrorActionPreference = 'Stop'\n")
+                            append("\$zip = '$zipPath'\n")
+                            append("\$root = '$installRoot'\n")
+                            append("\$exe = '$exePath'\n")
+                            append("Start-Sleep -Seconds 6\n")
+                            append("for (\$i = 0; \$i -lt 5; \$i++) {\n")
+                            append("  try { Expand-Archive -Path \$zip -DestinationPath \$root -Force; break } catch { Start-Sleep -Seconds 3 }\n")
+                            append("}\n")
+                            append("Remove-Item \$zip -Force\n")
+                            append("Start-Process -FilePath \$exe -WorkingDirectory (Split-Path \$exe)\n")
+                            append("Remove-Item \$PSCommandPath -Force\n")
+                        }
+                    Files.writeString(scriptPath, script, StandardCharsets.UTF_8)
+                    logger.info("Update downloaded; launching updater and exiting")
+                    Runtime
+                        .getRuntime()
+                        .exec(
+                            arrayOf(
+                                "cmd.exe",
+                                "/c",
+                                "start",
+                                "FlareUpdater",
+                                "powershell.exe",
+                                "-NoProfile",
+                                "-ExecutionPolicy",
+                                "Bypass",
+                                "-WindowStyle",
+                                "Hidden",
+                                "-File",
+                                scriptPath.toString(),
+                            ),
+                        )
+                    stop()
+                    exitProcess(0)
+                } catch (error: Exception) {
+                    logger.severe("Self-update failed: ${error.message}")
+                    runCatching { Files.deleteIfExists(zipPath) }
+                }
+            },
+            "Flare-Update",
+        ).apply { isDaemon = false }.start()
+        return buildJsonObject {
+            put("status", "started")
+            put("current_version_code", current)
+            put("message", "Downloading update; the app will restart automatically")
+        }
+    }
+
+    private fun downloadTo(
+        url: String,
+        target: Path,
+    ) {
+        val client =
+            java.net.http.HttpClient
+                .newHttpClient()
+        val httpRequest =
+            java.net.http.HttpRequest
+                .newBuilder(java.net.URI.create(url))
+                .header("Accept", "application/octet-stream")
+                .GET()
+                .build()
+        val response = client.send(httpRequest, java.net.http.HttpResponse.BodyHandlers.ofFile(target))
+        if (response.statusCode() !in 200..299) {
+            throw IllegalStateException("Update download failed with HTTP ${response.statusCode()}")
+        }
+    }
+
+    private fun isZipFile(path: Path): Boolean {
+        val header = ByteArray(2)
+        Files.newInputStream(path).use { input ->
+            if (input.readNBytes(header, 0, 2) < 2) return false
+        }
+        return header[0] == 'P'.code.toByte() && header[1] == 'K'.code.toByte()
+    }
+
+    /** Loads replies of one status via the same TweetDetail call the status detail screen uses. */
+    private fun statusRepliesResponse(body: ByteArray): JsonObject =
+        runBlocking {
+            val request = StatusRepliesRequest.parse(body)
+            val account = selectAccount(request.accountId, request.accountHost)
+            val chocolate =
+                koinGet<AccountService>().xqtSessionCookie(account.accountKey)
+                    ?: throw ApiException(409, "Selected account has no stored session cookie")
+            val page =
+                xqtStatusReplies(
+                    accountKey = account.accountKey,
+                    chocolate = chocolate,
+                    statusId = request.statusId,
+                    cursor = request.cursor,
+                    pageSize = request.limit,
+                )
+            buildJsonObject {
+                put("api_version", API_VERSION)
+                put("status_id", request.statusId)
+                put("account_id", account.accountKey.id)
+                put(
+                    "replies",
+                    buildJsonArray {
+                        page.items
+                            .asSequence()
+                            .mapNotNull(::postFromTimelineItem)
+                            .filter { it.statusKey.id != request.statusId }
+                            .forEach { add(postJson(it)) }
+                    },
+                )
+                putNullable("next_cursor", page.nextCursor)
+                put("has_more", page.nextCursor != null)
+            }
+        }
 
     private fun postFromTimelineItem(item: UiTimelineV2): UiTimelineV2.Post? =
         when (item) {
@@ -564,10 +737,71 @@ internal object FlareHttpServer {
         }
     }
 
+    private data class UpdateRequest(
+        val zipUrl: String,
+        val expectedVersionCode: Int?,
+    ) {
+        companion object {
+            fun parse(body: ByteArray): UpdateRequest {
+                if (body.isEmpty()) throw ApiException(400, "JSON request body is required")
+                val root =
+                    try {
+                        json.parseToJsonElement(body.toString(StandardCharsets.UTF_8)).jsonObject
+                    } catch (_: Exception) {
+                        throw ApiException(400, "Malformed JSON request body")
+                    }
+                val zipUrl = root.string("zip_url")?.trim().orEmpty()
+                if (!zipUrl.startsWith("http://") && !zipUrl.startsWith("https://")) {
+                    throw ApiException(400, "zip_url must be an http(s) URL")
+                }
+                return UpdateRequest(
+                    zipUrl = zipUrl,
+                    expectedVersionCode = root["expected_version_code"]?.jsonPrimitive?.intOrNull,
+                )
+            }
+
+            private fun JsonObject.string(key: String): String? = this[key]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
+        }
+    }
+
     private class ApiException(
         val status: Int,
         message: String,
     ) : RuntimeException(message)
+
+    private data class StatusRepliesRequest(
+        val statusId: String,
+        val accountId: String?,
+        val accountHost: String?,
+        val limit: Int,
+        val cursor: String?,
+    ) {
+        companion object {
+            fun parse(body: ByteArray): StatusRepliesRequest {
+                if (body.isEmpty()) throw ApiException(400, "JSON request body is required")
+                val root =
+                    try {
+                        json.parseToJsonElement(body.toString(StandardCharsets.UTF_8)).jsonObject
+                    } catch (_: Exception) {
+                        throw ApiException(400, "Malformed JSON request body")
+                    }
+                val statusId = root.string("status_id")?.trim().orEmpty()
+                if (statusId.isEmpty()) throw ApiException(400, "status_id is required")
+                if (!statusId.all(Char::isDigit)) throw ApiException(400, "status_id must be numeric")
+                val limit = root["limit"]?.jsonPrimitive?.intOrNull ?: 20
+                if (limit !in 1..MAX_LIMIT) throw ApiException(400, "limit must be between 1 and $MAX_LIMIT")
+                return StatusRepliesRequest(
+                    statusId = statusId,
+                    accountId = root.string("account_id")?.trim()?.takeIf(String::isNotEmpty),
+                    accountHost = root.string("account_host")?.trim()?.takeIf(String::isNotEmpty),
+                    limit = limit,
+                    cursor = root.string("cursor")?.trim()?.takeIf(String::isNotEmpty),
+                )
+            }
+
+            private fun JsonObject.string(key: String): String? = this[key]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
+        }
+    }
 
     private data class HttpRequest(
         val method: String,

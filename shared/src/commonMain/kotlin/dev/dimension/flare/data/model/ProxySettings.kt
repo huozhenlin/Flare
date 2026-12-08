@@ -44,7 +44,7 @@ private fun requireProxy(
 }
 
 @Serializable
-public enum class ProxyProtocol { HTTPS, SOCKS5 }
+public enum class ProxyProtocol { HTTP, HTTPS, SOCKS5 }
 
 @Serializable
 public enum class ProxyMode { SYSTEM, DIRECT, PROXY, INHERIT }

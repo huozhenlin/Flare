@@ -7,6 +7,7 @@ import dev.dimension.flare.data.datasource.microblog.PostActionFamily
 import dev.dimension.flare.data.datasource.microblog.capabilities
 import dev.dimension.flare.data.datasource.microblog.paging.PagingRequest
 import dev.dimension.flare.data.platform.xqtSessionCookie
+import dev.dimension.flare.data.platform.xqtStatusReplies
 import dev.dimension.flare.data.repository.AccountMicroblogDataSource
 import dev.dimension.flare.data.repository.AccountService
 import dev.dimension.flare.di.koinGet
@@ -251,6 +252,10 @@ internal object FlareHttpServer {
                                 writeJson(output, 200, searchUsers(request.body))
                             }
 
+                            request.method == "POST" && request.path == "/v1/status/replies" -> {
+                                writeJson(output, 200, statusRepliesResponse(request.body))
+                            }
+
                             else -> {
                                 writeError(output, 404, "Unknown endpoint")
                             }
@@ -370,13 +375,54 @@ internal object FlareHttpServer {
             }
         }
 
-    private suspend fun selectAccount(request: SearchRequest): AccountMicroblogDataSource {
+    private suspend fun selectAccount(request: SearchRequest): AccountMicroblogDataSource =
+        selectAccount(request.accountId, request.accountHost)
+
+    private suspend fun selectAccount(
+        accountId: String?,
+        accountHost: String?,
+    ): AccountMicroblogDataSource {
         val candidates = koinGet<AccountService>().allAccountServicesFlow().first().filter { it.platformId == X_PLATFORM_ID }
         return candidates.firstOrNull {
-            (request.accountId == null || it.accountKey.id == request.accountId) &&
-                (request.accountHost == null || it.accountKey.host.equals(request.accountHost, ignoreCase = true))
+            (accountId == null || it.accountKey.id == accountId) &&
+                (accountHost == null || it.accountKey.host.equals(accountHost, ignoreCase = true))
         } ?: throw ApiException(404, "No matching logged-in X account")
     }
+
+    /** Loads replies of one status via the same TweetDetail call the status detail screen uses. */
+    private fun statusRepliesResponse(body: ByteArray): JsonObject =
+        runBlocking {
+            val request = StatusRepliesRequest.parse(body)
+            val account = selectAccount(request.accountId, request.accountHost)
+            val chocolate =
+                koinGet<AccountService>().xqtSessionCookie(account.accountKey)
+                    ?: throw ApiException(409, "Selected account has no stored session cookie")
+            val page =
+                xqtStatusReplies(
+                    accountKey = account.accountKey,
+                    chocolate = chocolate,
+                    statusId = request.statusId,
+                    cursor = request.cursor,
+                    pageSize = request.limit,
+                )
+            buildJsonObject {
+                put("api_version", API_VERSION)
+                put("status_id", request.statusId)
+                put("account_id", account.accountKey.id)
+                put(
+                    "replies",
+                    buildJsonArray {
+                        page.items
+                            .asSequence()
+                            .mapNotNull(::postFromTimelineItem)
+                            .filter { it.statusKey.id != request.statusId }
+                            .forEach { add(postJson(it)) }
+                    },
+                )
+                putNullable("next_cursor", page.nextCursor)
+                put("has_more", page.nextCursor != null)
+            }
+        }
 
     private fun postFromTimelineItem(item: UiTimelineV2): UiTimelineV2.Post? =
         when (item) {
@@ -582,6 +628,40 @@ internal object FlareHttpServer {
         val status: Int,
         message: String,
     ) : RuntimeException(message)
+
+    private data class StatusRepliesRequest(
+        val statusId: String,
+        val accountId: String?,
+        val accountHost: String?,
+        val limit: Int,
+        val cursor: String?,
+    ) {
+        companion object {
+            fun parse(body: ByteArray): StatusRepliesRequest {
+                if (body.isEmpty()) throw ApiException(400, "JSON request body is required")
+                val root =
+                    try {
+                        json.parseToJsonElement(body.toString(StandardCharsets.UTF_8)).jsonObject
+                    } catch (_: Exception) {
+                        throw ApiException(400, "Malformed JSON request body")
+                    }
+                val statusId = root.string("status_id")?.trim().orEmpty()
+                if (statusId.isEmpty()) throw ApiException(400, "status_id is required")
+                if (!statusId.all(Char::isDigit)) throw ApiException(400, "status_id must be numeric")
+                val limit = root["limit"]?.jsonPrimitive?.intOrNull ?: 20
+                if (limit !in 1..MAX_LIMIT) throw ApiException(400, "limit must be between 1 and $MAX_LIMIT")
+                return StatusRepliesRequest(
+                    statusId = statusId,
+                    accountId = root.string("account_id")?.trim()?.takeIf(String::isNotEmpty),
+                    accountHost = root.string("account_host")?.trim()?.takeIf(String::isNotEmpty),
+                    limit = limit,
+                    cursor = root.string("cursor")?.trim()?.takeIf(String::isNotEmpty),
+                )
+            }
+
+            private fun JsonObject.string(key: String): String? = this[key]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
+        }
+    }
 
     private data class HttpRequest(
         val method: String,
