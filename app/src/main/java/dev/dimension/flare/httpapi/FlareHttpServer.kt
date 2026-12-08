@@ -232,7 +232,12 @@ internal object FlareHttpServer {
 
                             request.method == "GET" && request.path == "/v1/accounts/credential" -> {
                                 if (!authenticationEnabled) {
-                                    writeError(output, 403, "Credential export requires bearer authentication; enable it in Settings -> HTTP API")
+                                    writeError(
+                                        output,
+                                        403,
+                                        "Credential export requires bearer authentication; " +
+                                            "enable it in Settings -> HTTP API",
+                                    )
                                 } else {
                                     writeJson(output, 200, credentialsResponse())
                                 }
