@@ -1,0 +1,50 @@
+# Flare httpapi device farm — 2-node starter compose.
+#
+# Host prerequisites (real deployment machine, NOT a nested container):
+#   sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
+#   sudo modprobe ashmem_linux            # kernels < 5.18 only; 5.18+ has built-in ashmem
+#   docker + docker compose plugin
+#
+# Each node runs one redroid Android 14 instance. Flare debug APK (applicationId
+# dev.dimension.flare.httpapi) is installed per node; its HTTP API listens on the
+# guest's 8890 and is published to the host so the crawler platform can reach it.
+#
+# One Android account per node keeps device fingerprints 1:1 with accounts. To add
+# accounts, duplicate a service block with a new name, adb port, and API port.
+
+services:
+  flare-node-1:
+    image: redroid/redroid:14.0.0-latest
+    container_name: flare-node-1
+    privileged: true
+    ports:
+      - "5551:5555"   # adb
+      - "8891:8890"   # Flare HTTP API
+    volumes:
+      - flare-node-1-data:/data
+    command:
+      - androidboot.redroid_width=720
+      - androidboot.redroid_height=1280
+      - androidboot.redroid_dpi=320
+      - androidboot.redroid_gpu_mode=guest
+    restart: unless-stopped
+
+  flare-node-2:
+    image: redroid/redroid:14.0.0-latest
+    container_name: flare-node-2
+    privileged: true
+    ports:
+      - "5552:5555"   # adb
+      - "8892:8890"   # Flare HTTP API
+    volumes:
+      - flare-node-2-data:/data
+    command:
+      - androidboot.redroid_width=720
+      - androidboot.redroid_height=1280
+      - androidboot.redroid_dpi=320
+      - androidboot.redroid_gpu_mode=guest
+    restart: unless-stopped
+
+volumes:
+  flare-node-1-data:
+  flare-node-2-data:
