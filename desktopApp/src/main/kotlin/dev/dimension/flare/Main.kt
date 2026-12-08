@@ -24,6 +24,7 @@ import coil3.request.crossfade
 import dev.dimension.flare.common.DeeplinkHandler
 import dev.dimension.flare.di.DesktopKoinApplication
 import dev.dimension.flare.feature.plugin.management.ProvidePluginTextResolverV1
+import dev.dimension.flare.httpapi.FlareHttpServer
 import dev.dimension.flare.ui.component.PlatformTitleBar
 import dev.dimension.flare.ui.component.PlatformWindow
 import dev.dimension.flare.ui.component.proxyImageFetcherFactory
@@ -84,6 +85,7 @@ fun main(args: Array<String>) {
         return
     }
     startKoin<DesktopKoinApplication>()
+    FlareHttpServer.start()
     application {
         setSingletonImageLoaderFactory { context ->
             ImageLoader
