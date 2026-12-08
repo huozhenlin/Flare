@@ -7,6 +7,7 @@ The server starts with the application process and stops when Android kills that
 - Port: configurable from `Settings` → `HTTP API` (`1024`–`65535`)
 - Health: `GET /health` (no authentication)
 - Accounts: `GET /v1/accounts`
+- Account credentials: `GET /v1/accounts/credential` (always requires bearer authentication, even when authentication is disabled globally)
 - Post search: `POST /v1/search/posts`
 - User search: `POST /v1/search/users`
 - Authentication: `Authorization: Bearer <token>` by default; it can be disabled from `Settings` → `HTTP API`
@@ -32,3 +33,30 @@ curl http://PHONE_IP:8890/v1/search/posts \
 Select a specific logged-in X account with `account_id` and optionally `account_host`. Pass the
 returned `next_cursor` as `cursor` to load the next page. The current X data source searches the
 `Top` product for posts and the `People` product for users.
+
+`GET /v1/accounts/credential` exports the stored X web session cookie (`auth_token` + `ct0`) of
+every logged-in X account, so an external worker can issue authenticated requests without keeping
+this app process online. The endpoint refuses to serve when authentication is globally disabled:
+session cookies are bearer-equivalent credentials and must never be served unauthenticated.
+
+Example:
+
+```bash
+curl http://PHONE_IP:8890/v1/accounts/credential -H 'Authorization: Bearer TOKEN'
+```
+
+```json
+{
+  "api_version": 1,
+  "credentials": [
+    {
+      "account_id": "1860000000000000000",
+      "host": "x.com",
+      "platform": "xQt",
+      "session_cookie": "auth_token=...; ct0=...",
+      "auth_token": "...",
+      "ct0": "..."
+    }
+  ]
+}
+```

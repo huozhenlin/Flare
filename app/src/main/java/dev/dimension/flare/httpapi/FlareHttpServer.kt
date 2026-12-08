@@ -6,9 +6,11 @@ import dev.dimension.flare.data.datasource.microblog.ActionMenu
 import dev.dimension.flare.data.datasource.microblog.PostActionFamily
 import dev.dimension.flare.data.datasource.microblog.capabilities
 import dev.dimension.flare.data.datasource.microblog.paging.PagingRequest
+import dev.dimension.flare.data.platform.xqtSessionCookie
 import dev.dimension.flare.data.repository.AccountMicroblogDataSource
 import dev.dimension.flare.data.repository.AccountService
 import dev.dimension.flare.di.koinGet
+import dev.dimension.flare.model.MicroBlogKey
 import dev.dimension.flare.ui.model.UiMedia
 import dev.dimension.flare.ui.model.UiProfile
 import dev.dimension.flare.ui.model.UiTimelineV2
@@ -228,6 +230,14 @@ internal object FlareHttpServer {
                                 writeJson(output, 200, accountsResponse())
                             }
 
+                            request.method == "GET" && request.path == "/v1/accounts/credential" -> {
+                                if (!authenticationEnabled) {
+                                    writeError(output, 403, "Credential export requires bearer authentication; enable it in Settings -> HTTP API")
+                                } else {
+                                    writeJson(output, 200, credentialsResponse())
+                                }
+                            }
+
                             request.method == "POST" && request.path == "/v1/search/posts" -> {
                                 writeJson(output, 200, searchPosts(request.body))
                             }
@@ -272,6 +282,49 @@ internal object FlareHttpServer {
                 )
             }
         }
+
+    /** Exports the stored X web session cookie of every logged-in X account. */
+    private fun credentialsResponse(): JsonObject =
+        runBlocking {
+            val accountService = koinGet<AccountService>()
+            val accounts = accountService.allAccountServicesFlow().first().filter { it.platformId == X_PLATFORM_ID }
+            buildJsonObject {
+                put("api_version", API_VERSION)
+                put(
+                    "credentials",
+                    buildJsonArray {
+                        accounts.forEach { account ->
+                            val chocolate = accountService.xqtSessionCookie(account.accountKey)
+                            add(credentialJson(account.accountKey, chocolate))
+                        }
+                    },
+                )
+            }
+        }
+
+    private fun credentialJson(
+        accountKey: MicroBlogKey,
+        chocolate: String?,
+    ): JsonObject =
+        buildJsonObject {
+            put("account_id", accountKey.id)
+            put("host", accountKey.host)
+            put("platform", X_PLATFORM_ID)
+            putNullable("session_cookie", chocolate)
+            putNullable("auth_token", chocolate?.let { cookieValue(it, "auth_token") })
+            putNullable("ct0", chocolate?.let { cookieValue(it, "ct0") })
+        }
+
+    private fun cookieValue(
+        cookie: String,
+        name: String,
+    ): String? =
+        cookie.split(';')
+            .mapNotNull { part ->
+                val pair = part.trim().split('=', limit = 2)
+                if (pair.size == 2 && pair[0].equals(name, ignoreCase = true)) pair[1].takeIf(String::isNotEmpty) else null
+            }
+            .firstOrNull()
 
     private fun searchPosts(body: ByteArray): JsonObject =
         runBlocking {
