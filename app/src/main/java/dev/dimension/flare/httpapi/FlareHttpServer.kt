@@ -323,13 +323,15 @@ internal object FlareHttpServer {
     private fun cookieValue(
         cookie: String,
         name: String,
-    ): String? =
-        cookie.split(';')
-            .mapNotNull { part ->
-                val pair = part.trim().split('=', limit = 2)
-                if (pair.size == 2 && pair[0].equals(name, ignoreCase = true)) pair[1].takeIf(String::isNotEmpty) else null
+    ): String? {
+        for (part in cookie.split(';')) {
+            val pair = part.trim().split('=', limit = 2)
+            if (pair.size == 2 && pair[0].equals(name, ignoreCase = true)) {
+                pair[1].takeIf(String::isNotEmpty)?.let { return it }
             }
-            .firstOrNull()
+        }
+        return null
+    }
 
     private fun searchPosts(body: ByteArray): JsonObject =
         runBlocking {
