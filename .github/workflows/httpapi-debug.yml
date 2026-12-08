@@ -83,8 +83,9 @@ jobs:
       - name: Package distributable
         shell: pwsh
         run: |
-          $dir = Get-ChildItem "desktopApp/build/compose/binaries/main-release/distributable" | Select-Object -First 1
-          Compress-Archive -Path "$($dir.FullName)/*" -DestinationPath "flare-httpapi-${env:BUILD_VERSION}-windows.zip" -Force
+          $appDir = Get-ChildItem "desktopApp/build/compose/binaries/main-release/app" -Directory | Select-Object -First 1
+          if (-not $appDir) { throw "No distributable app directory found" }
+          Compress-Archive -Path "$($appDir.FullName)/*" -DestinationPath "flare-httpapi-${env:BUILD_VERSION}-windows.zip" -Force
           Get-Item "flare-httpapi-${env:BUILD_VERSION}-windows.zip"
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7
