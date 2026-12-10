@@ -1,25 +1,38 @@
 package dev.dimension.flare.httpapi
 
+import dev.dimension.flare.common.Locale
 import dev.dimension.flare.data.datasource.microblog.ActionMenu
 import dev.dimension.flare.data.datasource.microblog.PostActionFamily
+import dev.dimension.flare.data.datasource.microblog.accountProfileFlow
 import dev.dimension.flare.data.datasource.microblog.capabilities
 import dev.dimension.flare.data.datasource.microblog.paging.PagingRequest
+import dev.dimension.flare.data.model.ProxyMode
+import dev.dimension.flare.data.model.ProxyPolicy
+import dev.dimension.flare.data.model.ProxyProfile
+import dev.dimension.flare.data.model.ProxyProtocol
+import dev.dimension.flare.data.model.ProxySettings
 import dev.dimension.flare.data.platform.xqtSessionCookie
 import dev.dimension.flare.data.platform.xqtStatusReplies
 import dev.dimension.flare.data.repository.AccountMicroblogDataSource
 import dev.dimension.flare.data.repository.AccountService
+import dev.dimension.flare.data.repository.ProxyRepository
 import dev.dimension.flare.di.koinGet
 import dev.dimension.flare.model.MicroBlogKey
 import dev.dimension.flare.ui.model.UiMedia
 import dev.dimension.flare.ui.model.UiProfile
+import dev.dimension.flare.ui.model.UiState
 import dev.dimension.flare.ui.model.UiTimelineV2
+import dev.dimension.flare.ui.model.takeSuccess
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -33,14 +46,22 @@ import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest as JavaHttpRequest
+import java.net.http.HttpResponse as JavaHttpResponse
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
@@ -56,7 +77,14 @@ internal object FlareHttpServer {
     private const val TOKEN_KEY = "bearer_token"
     private const val AUTHENTICATION_ENABLED_KEY = "authentication_enabled"
     private const val PORT_KEY = "port"
+    private const val HUB_URL_KEY = "hub_url"
+    private const val NODE_ID_KEY = "node_id"
+    private const val HUB_TOKEN_KEY = "hub_token"
+    private const val HEARTBEAT_ENABLED_KEY = "heartbeat_enabled"
+    private const val HEARTBEAT_INTERVAL_SEC_KEY = "heartbeat_interval_sec"
     private const val DEFAULT_PORT = 8890
+    private const val DEFAULT_HUB_URL = "http://11.9.5.202:8830"
+    private const val DEFAULT_HEARTBEAT_INTERVAL_SEC = 30
     private const val SOCKET_TIMEOUT_MS = 30_000
     private const val MAX_HEADER_LINE_BYTES = 8 * 1024
     private const val MAX_HEADER_COUNT = 64
@@ -64,10 +92,19 @@ internal object FlareHttpServer {
     private const val MAX_LIMIT = 100
     private const val API_VERSION = 1
     private const val X_PLATFORM_ID = "xQt"
+    private const val X_PUBLIC_BEARER_TOKEN =
+        "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+    private const val X_DEFAULT_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Safari/537.36"
+    private const val X_DEFAULT_SEC_CH_UA =
+        "\"Chromium\";v=\"116\", \"Not)A;Brand\";v=\"24\", \"Google Chrome\";v=\"116\""
+    private const val X_PAIR_DICT_URL =
+        "https://raw.githubusercontent.com/fa0311/x-client-transaction-id-pair-dict/refs/heads/main/pair.json"
     private val json = Json { ignoreUnknownKeys = true }
     private val logger = Logger.getLogger(TAG)
     private val preferences: Preferences = Preferences.userNodeForPackage(FlareHttpServer::class.java)
     private val lock = Any()
+    private val heartbeatWakeLock = Object()
 
     @Volatile private var token: String? = null
 
@@ -78,6 +115,12 @@ internal object FlareHttpServer {
     @Volatile private var serverSocket: ServerSocket? = null
 
     @Volatile private var executor: ThreadPoolExecutor? = null
+
+    @Volatile private var lastHeartbeatAtMs: Long = 0L
+
+    @Volatile private var lastHeartbeatHttpStatus: Int = 0
+
+    @Volatile private var lastHeartbeatMessage: String = "Waiting for initial heartbeat"
 
     private var generation: Int = 0
 
@@ -94,6 +137,10 @@ internal object FlareHttpServer {
             runGeneration = ++generation
         }
         Thread({ acceptConnections(runGeneration, port) }, "Flare-HttpApi-Accept").apply {
+            isDaemon = true
+            start()
+        }
+        Thread({ heartbeatLoop(runGeneration) }, "Flare-HttpApi-Heartbeat").apply {
             isDaemon = true
             start()
         }
@@ -114,6 +161,7 @@ internal object FlareHttpServer {
             serverSocket = null
             executor = null
         }
+        wakeHeartbeat()
         runCatching { socket?.close() }
         workers?.shutdownNow()
     }
@@ -133,6 +181,69 @@ internal object FlareHttpServer {
         require(isValidPort(port)) { "port must be between 1024 and 65535" }
         preferences.putInt(PORT_KEY, port)
         if (port != activePort) restart()
+    }
+
+    fun hubUrl(): String =
+        preferences
+            .get(
+                HUB_URL_KEY,
+                System.getenv("FLARE_HUB_URL")?.trim()?.takeIf(String::isNotEmpty) ?: DEFAULT_HUB_URL,
+            ).trim()
+
+    fun nodeId(): String =
+        preferences
+            .get(
+                NODE_ID_KEY,
+                System.getenv("FLARE_NODE_ID")?.trim()?.takeIf(String::isNotEmpty) ?: defaultNodeId(),
+            ).trim()
+            .ifEmpty { defaultNodeId() }
+
+    fun hubToken(): String =
+        preferences
+            .get(
+                HUB_TOKEN_KEY,
+                System.getenv("FLARE_HUB_TOKEN")?.trim().orEmpty(),
+            ).trim()
+
+    fun isHeartbeatEnabled(): Boolean = preferences.getBoolean(HEARTBEAT_ENABLED_KEY, true)
+
+    fun heartbeatIntervalSec(): Int =
+        preferences
+            .getInt(HEARTBEAT_INTERVAL_SEC_KEY, DEFAULT_HEARTBEAT_INTERVAL_SEC)
+            .coerceIn(5, 3600)
+
+    fun lastHeartbeatSummary(): String =
+        if (lastHeartbeatAtMs == 0L) {
+            lastHeartbeatMessage
+        } else {
+            "${Instant.ofEpochMilli(lastHeartbeatAtMs)} · HTTP $lastHeartbeatHttpStatus · $lastHeartbeatMessage"
+        }
+
+    fun updateHubConfig(
+        hubUrl: String? = null,
+        nodeId: String? = null,
+        hubToken: String? = null,
+        heartbeatEnabled: Boolean? = null,
+        heartbeatIntervalSec: Int? = null,
+    ) {
+        hubUrl?.trim()?.let { preferences.put(HUB_URL_KEY, it) }
+        nodeId?.trim()?.let { preferences.put(NODE_ID_KEY, it.ifEmpty { defaultNodeId() }) }
+        hubToken?.trim()?.let { preferences.put(HUB_TOKEN_KEY, it) }
+        heartbeatEnabled?.let { preferences.putBoolean(HEARTBEAT_ENABLED_KEY, it) }
+        heartbeatIntervalSec?.let { preferences.putInt(HEARTBEAT_INTERVAL_SEC_KEY, it.coerceIn(5, 3600)) }
+        wakeHeartbeat()
+    }
+
+    fun triggerHeartbeatAsync(trigger: String = "manual") {
+        Thread(
+            {
+                runCatching { sendHeartbeatOnce(trigger = trigger) }
+            },
+            "Flare-HttpApi-HeartbeatNow",
+        ).apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun isValidPort(port: Int): Boolean = port in 1024..65535
@@ -260,6 +371,30 @@ internal object FlareHttpServer {
                                 writeJson(output, 200, statusRepliesResponse(request.body))
                             }
 
+                            request.method == "GET" && request.path == "/v1/hub/status" -> {
+                                if (!authenticationEnabled) {
+                                    writeError(output, 403, "Hub status requires bearer authentication")
+                                } else {
+                                    writeJson(output, 200, hubStatusResponse())
+                                }
+                            }
+
+                            request.method == "POST" && request.path == "/v1/hub/config" -> {
+                                if (!authenticationEnabled) {
+                                    writeError(output, 403, "Hub config requires bearer authentication")
+                                } else {
+                                    writeJson(output, 200, updateHubConfigResponse(request.body))
+                                }
+                            }
+
+                            request.method == "POST" && request.path == "/v1/hub/heartbeat" -> {
+                                if (!authenticationEnabled) {
+                                    writeError(output, 403, "Hub heartbeat requires bearer authentication")
+                                } else {
+                                    writeJson(output, 200, triggerHeartbeatResponse(request.body))
+                                }
+                            }
+
                             else -> {
                                 writeError(output, 404, "Unknown endpoint")
                             }
@@ -301,15 +436,21 @@ internal object FlareHttpServer {
     private fun credentialsResponse(): JsonObject =
         runBlocking {
             val accountService = koinGet<AccountService>()
+            val proxySettings = runCatching { koinGet<ProxyRepository>().settings.first() }.getOrElse { ProxySettings() }
             val accounts = accountService.allAccountServicesFlow().first().filter { it.platformId == X_PLATFORM_ID }
             buildJsonObject {
                 put("api_version", API_VERSION)
+                put("node_id", nodeId())
+                put("app_version", appVersionJson())
+                put("client_fingerprint", clientFingerprintJson())
+                put("global_proxy", globalProxyJson(proxySettings))
                 put(
                     "credentials",
                     buildJsonArray {
                         accounts.forEach { account ->
                             val chocolate = accountService.xqtSessionCookie(account.accountKey)
-                            add(credentialJson(account.accountKey, chocolate))
+                            val profile = cachedAccountProfile(account)
+                            add(credentialJson(account.accountKey, chocolate, profile, proxySettings))
                         }
                     },
                 )
@@ -319,14 +460,31 @@ internal object FlareHttpServer {
     private fun credentialJson(
         accountKey: MicroBlogKey,
         chocolate: String?,
+        profile: UiProfile? = null,
+        proxySettings: ProxySettings? = null,
     ): JsonObject =
         buildJsonObject {
             put("account_id", accountKey.id)
             put("host", accountKey.host)
             put("platform", X_PLATFORM_ID)
+            putNullable("handle", profile?.handle?.raw)
+            putNullable("name", profile?.name?.innerText)
+            putNullable("avatar_url", profile?.avatar?.url)
             putNullable("session_cookie", chocolate)
             putNullable("auth_token", chocolate?.let { cookieValue(it, "auth_token") })
             putNullable("ct0", chocolate?.let { cookieValue(it, "ct0") })
+            putNullable("guest_token", chocolate?.let { cookieValue(it, "gt") })
+            putNullable("twid", chocolate?.let { cookieValue(it, "twid") })
+            putNullable("kdt", chocolate?.let { cookieValue(it, "kdt") })
+            put(
+                "cookie_names",
+                buildJsonArray {
+                    cookieNames(chocolate).forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                },
+            )
+            if (proxySettings != null) {
+                put("proxy", accountProxyJson(accountKey, proxySettings))
+            }
         }
 
     private fun cookieValue(
@@ -341,6 +499,399 @@ internal object FlareHttpServer {
         }
         return null
     }
+
+    private fun cookieNames(cookie: String?): List<String> {
+        if (cookie.isNullOrBlank()) return emptyList()
+        return cookie
+            .split(';')
+            .mapNotNull { part ->
+                val name = part.trim().substringBefore('=', "").trim()
+                name.takeIf(String::isNotEmpty)
+            }.distinct()
+    }
+
+    private suspend fun cachedAccountProfile(account: AccountMicroblogDataSource): UiProfile? =
+        runCatching {
+            withTimeoutOrNull(800L) {
+                account.dataSource
+                    .accountProfileFlow()
+                    ?.firstOrNull { it is UiState.Success }
+                    ?.takeSuccess()
+            }
+        }.getOrNull()
+
+    private fun clientFingerprintJson(): JsonObject =
+        buildJsonObject {
+            put("user_agent", X_DEFAULT_USER_AGENT)
+            put("sec_ch_ua", X_DEFAULT_SEC_CH_UA)
+            put("sec_ch_ua_mobile", "?0")
+            put("sec_ch_ua_platform", "\"Windows\"")
+            put("sec_fetch_dest", "empty")
+            put("sec_fetch_mode", "cors")
+            put("sec_fetch_site", "same-origin")
+            put("client_language", normalizedClientLanguage(Locale.language))
+            put("bearer_token", X_PUBLIC_BEARER_TOKEN)
+            put("x_twitter_active_user", "yes")
+            put("x_twitter_auth_type", "OAuth2Session")
+            put(
+                "transaction_id_spec",
+                buildJsonObject {
+                    put("keyword", "obfiowerehiring")
+                    put("addition_random_number", 3)
+                    put("epoch_offset_sec", 1682924400L)
+                    put("pair_dict_url", X_PAIR_DICT_URL)
+                },
+            )
+            put(
+                "graphql_query_ids",
+                buildJsonObject {
+                    put("SearchTimeline", "Yw6L66Pw54NHKuq4Dp7b4Q")
+                    put("TweetDetail", "oCon7R-cgWRFy6EfZjaKfg")
+                    put("Bookmarks", "XD0ViOeSOW4YoeNTGjVaYw")
+                    put("UserTweets", "36rb3Xj3iJ64Q-9wKDjCcQ")
+                    put("UserTweetsAndReplies", "D5eKzDa5ZoJuC1TCeAXbWA")
+                },
+            )
+        }
+
+    private fun normalizedClientLanguage(locale: String): String {
+        val normalized = locale.trim().replace('_', '-')
+        if (normalized.isBlank()) return "en"
+        if (normalized.equals("en-GB", ignoreCase = true)) return "en-GB"
+        val lower = normalized.lowercase()
+        return when {
+            lower == "zh" || lower.startsWith("zh-hans") || lower == "zh-cn" -> "zh-cn"
+            lower.startsWith("zh-hant") || lower == "zh-tw" || lower == "zh-hk" -> "zh-tw"
+            else -> lower.substringBefore('-').ifBlank { "en" }
+        }
+    }
+
+    private fun globalProxyJson(settings: ProxySettings): JsonObject {
+        val policy = settings.global
+        val profile =
+            if (policy.mode == ProxyMode.PROXY) {
+                settings.profiles.firstOrNull { it.id == policy.proxyId }
+            } else {
+                null
+            }
+        return proxyPolicyJson(
+            policyMode = policy.mode,
+            effectiveMode = policy.mode,
+            profile = profile,
+        )
+    }
+
+    private fun accountProxyJson(
+        accountKey: MicroBlogKey,
+        settings: ProxySettings,
+    ): JsonObject {
+        val explicitPolicy: ProxyPolicy = settings.policy(accountKey)
+        val resolvedPolicy: ProxyPolicy =
+            if (explicitPolicy.mode == ProxyMode.INHERIT) {
+                settings.global
+            } else {
+                explicitPolicy
+            }
+        val profile: ProxyProfile? =
+            if (resolvedPolicy.mode == ProxyMode.PROXY) {
+                settings.profiles.firstOrNull { it.id == resolvedPolicy.proxyId }
+            } else {
+                null
+            }
+        return proxyPolicyJson(
+            policyMode = explicitPolicy.mode,
+            effectiveMode = resolvedPolicy.mode,
+            profile = profile,
+        )
+    }
+
+    private fun proxyPolicyJson(
+        policyMode: ProxyMode,
+        effectiveMode: ProxyMode,
+        profile: ProxyProfile?,
+    ): JsonObject {
+        val protocolName = profile?.protocol?.name
+        val host = profile?.host
+        val port = profile?.port
+        val proxyUrl =
+            if (effectiveMode == ProxyMode.PROXY && protocolName != null && !host.isNullOrBlank() && port != null) {
+                val scheme =
+                    when (profile.protocol) {
+                        ProxyProtocol.HTTP -> "http"
+                        ProxyProtocol.HTTPS -> "https"
+                        ProxyProtocol.SOCKS5 -> "socks5"
+                    }
+                "$scheme://$host:$port"
+            } else {
+                null
+            }
+        return buildJsonObject {
+            put("policy_mode", policyMode.name)
+            put("effective_mode", effectiveMode.name)
+            putNullable("profile_id", profile?.id)
+            putNullable("profile_name", profile?.name)
+            putNullable("protocol", protocolName)
+            putNullable("host", host)
+            put("port", port?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: JsonNull)
+            putNullable("proxy_url", proxyUrl)
+        }
+    }
+
+    private fun heartbeatLoop(runGeneration: Int) {
+        sleepInterruptibly(5_000L)
+        while (true) {
+            val active = synchronized(lock) { generation == runGeneration && executor != null }
+            if (!active) return
+            if (isHeartbeatEnabled() && hubUrl().isNotBlank()) {
+                runCatching { sendHeartbeatOnce(trigger = "scheduled") }
+                    .onFailure { error ->
+                        lastHeartbeatAtMs = System.currentTimeMillis()
+                        lastHeartbeatHttpStatus = 0
+                        lastHeartbeatMessage = "Error: ${error.message ?: error.javaClass.simpleName}"
+                        logger.warning("Heartbeat to hub failed: ${error.message}")
+                    }
+            }
+            val waitMs = heartbeatIntervalSec() * 1_000L
+            sleepInterruptibly(waitMs)
+        }
+    }
+
+    private fun sleepInterruptibly(timeoutMs: Long) {
+        synchronized(heartbeatWakeLock) {
+            runCatching { heartbeatWakeLock.wait(timeoutMs.coerceAtLeast(250L)) }
+        }
+    }
+
+    private fun wakeHeartbeat() {
+        synchronized(heartbeatWakeLock) {
+            heartbeatWakeLock.notifyAll()
+        }
+    }
+
+    private fun buildHeartbeatPayload(trigger: String): JsonObject =
+        runBlocking {
+            val accountService = koinGet<AccountService>()
+            val proxySettings = runCatching { koinGet<ProxyRepository>().settings.first() }.getOrElse { ProxySettings() }
+            val accounts = accountService.allAccountServicesFlow().first().filter { it.platformId == X_PLATFORM_ID }
+            val lanIps = detectLanIpv4Addresses()
+            buildJsonObject {
+                put("api_version", API_VERSION)
+                put("trigger", trigger)
+                put("node_id", nodeId())
+                put("node_type", "flare_desktop")
+                put("hostname", detectHostname())
+                putNullable("lan_ip", lanIps.firstOrNull())
+                put(
+                    "lan_ips",
+                    buildJsonArray {
+                        lanIps.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    },
+                )
+                put("httpapi_port", activePort)
+                put("httpapi_token", bearerToken())
+                put("authentication_required", authenticationEnabled)
+                put("timestamp_ms", System.currentTimeMillis())
+                put("app_version", appVersionJson())
+                put("client_fingerprint", clientFingerprintJson())
+                put("global_proxy", globalProxyJson(proxySettings))
+                put(
+                    "accounts",
+                    buildJsonArray {
+                        accounts.forEach { account ->
+                            val chocolate = accountService.xqtSessionCookie(account.accountKey)
+                            val profile = cachedAccountProfile(account)
+                            add(credentialJson(account.accountKey, chocolate, profile, proxySettings))
+                        }
+                    },
+                )
+            }
+        }
+
+    private fun sendHeartbeatOnce(
+        trigger: String,
+        targetHubUrlOverride: String? = null,
+    ): JsonObject {
+        val baseHubUrl = (targetHubUrlOverride?.trim()?.takeIf(String::isNotEmpty) ?: hubUrl()).trimEnd('/')
+        if (!baseHubUrl.startsWith("http://") && !baseHubUrl.startsWith("https://")) {
+            throw ApiException(400, "hub_url must start with http:// or https://")
+        }
+        val endpoint = "$baseHubUrl/internal/v1/nodes/heartbeat"
+        val payload = buildHeartbeatPayload(trigger = trigger)
+        val payloadBytes = payload.toString().toByteArray(StandardCharsets.UTF_8)
+        val client =
+            HttpClient
+                .newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .build()
+        val requestBuilder =
+            JavaHttpRequest
+                .newBuilder(URI.create(endpoint))
+                .timeout(Duration.ofSeconds(15))
+                .header("Content-Type", "application/json; charset=utf-8")
+                .header("Accept", "application/json")
+                .header("X-Flare-Node-Id", nodeId())
+        val secret = hubToken()
+        if (secret.isNotEmpty()) {
+            requestBuilder.header("Authorization", "Bearer $secret")
+            requestBuilder.header("X-Node-Token", secret)
+        }
+        val response =
+            try {
+                client.send(
+                    requestBuilder.POST(JavaHttpRequest.BodyPublishers.ofByteArray(payloadBytes)).build(),
+                    JavaHttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8),
+                )
+            } catch (error: Exception) {
+                lastHeartbeatAtMs = System.currentTimeMillis()
+                lastHeartbeatHttpStatus = 0
+                lastHeartbeatMessage = "Failed: ${error.message ?: error.javaClass.simpleName}"
+                throw error
+            }
+
+        lastHeartbeatAtMs = System.currentTimeMillis()
+        lastHeartbeatHttpStatus = response.statusCode()
+        val responseBody = response.body().orEmpty()
+        val parsedResponse =
+            runCatching { json.parseToJsonElement(responseBody).jsonObject }.getOrNull()
+        lastHeartbeatMessage =
+            if (response.statusCode() in 200..299) {
+                "OK (${payload["accounts"]?.let { (it as? kotlinx.serialization.json.JsonArray)?.size } ?: 0} accounts synced)"
+            } else {
+                "HTTP ${response.statusCode()}: ${responseBody.take(120)}"
+            }
+
+        parsedResponse?.get("pending_command")?.takeUnless { it is JsonNull }?.jsonObject?.let { cmd ->
+            val action = cmd["action"]?.jsonPrimitive?.contentOrNull
+            if (action == "apply_update") {
+                val zipUrl = cmd["zip_url"]?.jsonPrimitive?.contentOrNull
+                val expectedCode = cmd["expected_version_code"]?.jsonPrimitive?.intOrNull
+                if (!zipUrl.isNullOrBlank()) {
+                    runCatching {
+                        val updateBody =
+                            buildJsonObject {
+                                put("zip_url", zipUrl)
+                                if (expectedCode != null) put("expected_version_code", expectedCode)
+                            }.toString().toByteArray(StandardCharsets.UTF_8)
+                        applyUpdateResponse(updateBody)
+                    }.onFailure { logger.warning("Pending update command failed: ${it.message}") }
+                }
+            }
+        }
+
+        return buildJsonObject {
+            put("status", if (response.statusCode() in 200..299) "ok" else "error")
+            put("hub_endpoint", endpoint)
+            put("http_status", response.statusCode())
+            put("last_heartbeat_at_ms", lastHeartbeatAtMs)
+            put("message", lastHeartbeatMessage)
+            put("hub_response", parsedResponse ?: JsonNull)
+        }
+    }
+
+    private fun hubStatusResponse(): JsonObject =
+        buildJsonObject {
+            put("api_version", API_VERSION)
+            put(
+                "hub_config",
+                buildJsonObject {
+                    put("hub_url", hubUrl())
+                    put("node_id", nodeId())
+                    put("hub_token_configured", hubToken().isNotEmpty())
+                    put("heartbeat_enabled", isHeartbeatEnabled())
+                    put("heartbeat_interval_sec", heartbeatIntervalSec())
+                },
+            )
+            put(
+                "heartbeat_state",
+                buildJsonObject {
+                    put("last_heartbeat_at_ms", lastHeartbeatAtMs)
+                    put("last_http_status", lastHeartbeatHttpStatus)
+                    put("last_message", lastHeartbeatMessage)
+                },
+            )
+            put("snapshot", buildHeartbeatPayload(trigger = "inspect"))
+        }
+
+    private fun updateHubConfigResponse(body: ByteArray): JsonObject {
+        if (body.isEmpty()) throw ApiException(400, "JSON request body is required")
+        val root =
+            try {
+                json.parseToJsonElement(body.toString(StandardCharsets.UTF_8)).jsonObject
+            } catch (_: Exception) {
+                throw ApiException(400, "Malformed JSON request body")
+            }
+        val newHubUrl = root["hub_url"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
+        val newNodeId = root["node_id"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
+        val newHubToken = root["hub_token"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
+        val newEnabled = root["heartbeat_enabled"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.booleanOrNull
+        val newInterval = root["heartbeat_interval_sec"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.intOrNull
+        updateHubConfig(
+            hubUrl = newHubUrl,
+            nodeId = newNodeId,
+            hubToken = newHubToken,
+            heartbeatEnabled = newEnabled,
+            heartbeatIntervalSec = newInterval,
+        )
+        if (isHeartbeatEnabled() && hubUrl().isNotBlank()) {
+            triggerHeartbeatAsync(trigger = "config_updated")
+        }
+        return hubStatusResponse()
+    }
+
+    private fun triggerHeartbeatResponse(body: ByteArray): JsonObject {
+        val targetOverride =
+            if (body.isEmpty()) {
+                null
+            } else {
+                runCatching {
+                    json
+                        .parseToJsonElement(body.toString(StandardCharsets.UTF_8))
+                        .jsonObject["hub_url"]
+                        ?.takeUnless { it is JsonNull }
+                        ?.jsonPrimitive
+                        ?.contentOrNull
+                }.getOrNull()
+            }
+        return try {
+            sendHeartbeatOnce(trigger = "api_trigger", targetHubUrlOverride = targetOverride)
+        } catch (error: ApiException) {
+            throw error
+        } catch (error: Exception) {
+            buildJsonObject {
+                put("status", "error")
+                put("http_status", 0)
+                put("last_heartbeat_at_ms", lastHeartbeatAtMs)
+                put("message", error.message ?: error.javaClass.simpleName)
+            }
+        }
+    }
+
+    private fun defaultNodeId(): String = "${detectHostname()}:${configuredPort()}"
+
+    private fun detectHostname(): String =
+        runCatching {
+            System.getenv("COMPUTERNAME")?.takeIf(String::isNotBlank)
+                ?: System.getenv("HOSTNAME")?.takeIf(String::isNotBlank)
+                ?: InetAddress.getLocalHost().hostName
+        }.getOrDefault("flare-node")
+
+    private fun detectLanIpv4Addresses(): List<String> =
+        runCatching {
+            val result = mutableListOf<String>()
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching emptyList()
+            while (interfaces.hasMoreElements()) {
+                val networkInterface = interfaces.nextElement()
+                if (!networkInterface.isUp || networkInterface.isLoopback) continue
+                val addresses = networkInterface.inetAddresses
+                while (addresses.hasMoreElements()) {
+                    val address = addresses.nextElement()
+                    if (address is Inet4Address && !address.isLoopbackAddress && !address.isLinkLocalAddress) {
+                        result.add(address.hostAddress)
+                    }
+                }
+            }
+            result.distinct()
+        }.getOrDefault(emptyList())
 
     private fun searchPosts(body: ByteArray): JsonObject =
         runBlocking {
@@ -394,6 +945,9 @@ internal object FlareHttpServer {
     }
 
     private fun appVersionResponse(): JsonObject =
+        appVersionJson()
+
+    private fun appVersionJson(): JsonObject =
         buildJsonObject {
             put("api_version", API_VERSION)
             put("version_name", dev.dimension.flare.BuildConfig.versionName)

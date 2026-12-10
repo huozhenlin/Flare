@@ -11,6 +11,11 @@ The server starts with the application process and stops when Android kills that
 - Post search: `POST /v1/search/posts`
 - User search: `POST /v1/search/users`
 - Status replies: `POST /v1/status/replies` (body: `status_id` required, optional `account_id`, `account_host`, `limit`, `cursor`)
+- App version: `GET /v1/app/version`
+- Self-update: `POST /v1/update/apply` (desktop Windows zip self-update)
+- Hub status & snapshot: `GET /v1/hub/status` (always requires bearer authentication)
+- Hub config update: `POST /v1/hub/config` (always requires bearer authentication)
+- Immediate Hub heartbeat: `POST /v1/hub/heartbeat` (always requires bearer authentication)
 - Authentication: `Authorization: Bearer <token>` by default; it can be disabled from `Settings` → `HTTP API`
 
 Bearer-token authentication is enabled by default. The token is generated on first startup, stored
@@ -49,6 +54,14 @@ curl http://PHONE_IP:8890/v1/accounts/credential -H 'Authorization: Bearer TOKEN
 ```json
 {
   "api_version": 1,
+  "node_id": "DESKTOP-NODE:8890",
+  "client_fingerprint": {
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)...",
+    "sec_ch_ua": "\"Chromium\";v=\"116\", \"Not)A;Brand\";v=\"24\", \"Google Chrome\";v=\"116\"",
+    "sec_ch_ua_platform": "\"Windows\"",
+    "client_language": "en",
+    "bearer_token": "AAAAAAAAAAAAAAAAAAAAANRILg..."
+  },
   "credentials": [
     {
       "account_id": "1860000000000000000",
@@ -56,8 +69,24 @@ curl http://PHONE_IP:8890/v1/accounts/credential -H 'Authorization: Bearer TOKEN
       "platform": "xQt",
       "session_cookie": "auth_token=...; ct0=...",
       "auth_token": "...",
-      "ct0": "..."
+      "ct0": "...",
+      "proxy": {
+        "policy_mode": "PROXY",
+        "effective_mode": "PROXY",
+        "protocol": "HTTP",
+        "host": "11.9.5.202",
+        "port": 18081,
+        "proxy_url": "http://11.9.5.202:18081"
+      }
     }
   ]
 }
 ```
+
+## SpiderHub Heartbeat Reporter
+
+Desktop builds automatically report node health, app version, X client fingerprint, per-account
+proxy configuration, and full session cookies to SpiderHub (`POST /internal/v1/nodes/heartbeat`)
+every 30 seconds by default (`http://11.9.5.202:8830`). You can configure `hub_url`, `node_id`,
+`hub_token`, `heartbeat_enabled`, and `heartbeat_interval_sec` in `Settings` → `HTTP API` or via
+`POST /v1/hub/config`.
